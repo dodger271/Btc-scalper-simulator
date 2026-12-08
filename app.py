@@ -1,27 +1,30 @@
-import time
+import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pandas as pd
-import streamlit as st
 import plotly.express as px
+import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
-from engine import (
-    MODELS, fetch_coinbase_data, process_models, load_state, save_state,
-    reset_state, cost_summary
+import engine
+
+PRODUCTS = ("BTC-GBP", "ETH-GBP", "SOL-GBP")
+STARTING_CASH = 1000.0
+
+st.set_page_config(page_title="Multi-Asset Scalper Lab", page_icon="📊", layout="wide")
+st.title("📊 Multi-Asset Scalper Lab")
+st.caption(
+    "Coinbase public market data · BTC / ETH / SOL · paper trading only · "
+    "18 independent virtual accounts · no exchange login or real orders"
 )
-
-st.set_page_config(page_title="BTC Scalper Lab", page_icon="₿", layout="wide")
-
-st.title("₿ BTC Scalper Lab")
-st.caption("Coinbase BTC-GBP · paper trading only · no account connection or trading permissions")
 
 with st.sidebar:
     st.header("Simulation settings")
     fee_pct = st.number_input(
         "Estimated taker fee per side (%)", min_value=0.0, max_value=2.0,
         value=0.40, step=0.05,
-        help="Replace this placeholder with your actual Coinbase Advanced fee tier."
+        help="Placeholder only. Set this to the actual fee applicable to your account."
     )
     slippage_pct = st.number_input(
         "Estimated slippage per side (%)", min_value=0.0, max_value=1.0,
@@ -30,136 +33,221 @@ with st.sidebar:
     spread_pct = st.number_input(
         "Estimated full bid/ask spread (%)", min_value=0.0, max_value=1.0,
         value=0.02, step=0.01,
-        help="The app also displays Coinbase's observed bid/ask spread when available. This estimate is used conservatively in the paper fills."
+        help="This estimate is used for simulated fills; observed bid/ask is displayed separately."
     )
-    refresh = st.selectbox("Refresh interval", [30, 60, 120], index=1, format_func=lambda x: f"{x} seconds")
+    refresh = st.selectbox(
+        "Refresh interval", [30, 60, 120], index=1,
+        format_func=lambda x: f"{x} seconds"
+    )
     st.divider()
-    st.caption("Each strategy has its own virtual £1,000 account. Long-only spot simulation; no leverage or short selling.")
-    if st.button("Reset all simulated accounts", type="secondary"):
-        reset_state()
-        st.success("Simulation accounts reset to £1,000.")
+    st.caption(
+        "Each asset has six separate £1,000 virtual accounts. "
+        "Total starting virtual capital: £18,000. Long-only spot; no leverage."
+    )
+    if st.button("Reset all 18 simulated accounts", type="secondary"):
+        for product in PRODUCTS:
+            engine.DB_PATH = Path(f"paper_{product.lower().replace('-', '_')}.sqlite3")
+            engine.reset_state()
+        st.success("All 18 virtual accounts reset to £1,000 each.")
         st.rerun()
 
-st_autorefresh(interval=refresh * 1000, key="market_refresh")
+st_autorefresh(interval=refresh * 1000, key="multi_asset_refresh")
 
-@st.cache_data(ttl=25, show_spinner=False)
-def get_market():
-    return fetch_coinbase_data("BTC-GBP")
+@st.cache_data(ttl=20, show_spinner=False)
+def get_market(product_id):
+    return engine.fetch_coinbase_data(product_id)
 
-try:
-    candles, ticker = get_market()
-except Exception as exc:
-    st.error(f"Could not retrieve Coinbase public market data: {exc}")
-    st.info("The simulator needs internet access to Coinbase's public market-data API. No API key is required.")
+market_data = {}
+states = {}
+errors = {}
+events_by_product = {}
+
+for product in PRODUCTS:
+    try:
+        candles, ticker = get_market(product)
+        if candles.empty or len(candles) < 40:
+            raise RuntimeError("Not enough recent one-minute candles.")
+        engine.DB_PATH = Path(f"paper_{product.lower().replace('-', '_')}.sqlite3")
+        state = engine.load_state()
+        state, events = engine.process_models(
+            candles=candles,
+            state=state,
+            fee_pct=fee_pct / 100,
+            slippage_pct=slippage_pct / 100,
+            spread_pct=spread_pct / 100,
+        )
+        engine.save_state(state)
+        # Use the last completed candle for account valuation, matching the engine.
+        last = candles.iloc[-2]
+        price = float(last["close"])
+        bid = float(ticker.get("bid") or price)
+        ask = float(ticker.get("ask") or price)
+        observed_spread = (
+            (ask - bid) / ((ask + bid) / 2) * 100
+            if ask > 0 and bid > 0 else None
+        )
+        market_data[product] = {
+            "candles": candles, "price": price, "bid": bid, "ask": ask,
+            "observed_spread": observed_spread, "last_time": int(last["time"])
+        }
+        states[product] = state
+        events_by_product[product] = events
+    except Exception as exc:
+        errors[product] = f"{type(exc).__name__}: {exc}"
+
+if errors:
+    for product, message in errors.items():
+        st.warning(f"{product}: market data or simulation update failed — {message}")
+
+if not market_data:
+    st.error("No market data could be loaded. The dashboard will retry on the next refresh.")
     st.stop()
 
-if candles.empty or len(candles) < 40:
-    st.warning("Not enough recent candle data yet. Please refresh in a minute.")
-    st.stop()
-
-last = candles.iloc[-1]
-price = float(last["close"])
-bid = float(ticker.get("bid", price))
-ask = float(ticker.get("ask", price))
-observed_spread = ((ask - bid) / ((ask + bid) / 2) * 100) if ask > 0 and bid > 0 else None
-round_trip = cost_summary(fee_pct, slippage_pct, spread_pct)
-
-state = load_state()
-state, events = process_models(
-    candles=candles,
-    state=state,
-    fee_pct=fee_pct / 100,
-    slippage_pct=slippage_pct / 100,
-    spread_pct=spread_pct / 100,
+round_trip = engine.cost_summary(fee_pct, slippage_pct, spread_pct)
+st.subheader("Live market snapshot")
+cols = st.columns(len(market_data))
+for col, (product, info) in zip(cols, market_data.items()):
+    col.metric(product, f"£{info['price']:,.4f}")
+    col.caption(
+        f"Bid / ask £{info['bid']:,.4f} / £{info['ask']:,.4f}"
+    )
+    col.caption(
+        f"Observed spread: {info['observed_spread']:.3f}%"
+        if info["observed_spread"] is not None else "Observed spread unavailable"
+    )
+st.caption(
+    f"Estimated round-trip costs: {round_trip:.3f}% "
+    f"(2 × fee + 2 × slippage + estimated full spread). "
+    "A further 0.10 percentage-point safety buffer is used by the entry cost gate."
 )
-save_state(state)
 
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("BTC-GBP last price", f"£{price:,.2f}")
-c2.metric("Coinbase bid / ask", f"£{bid:,.2f} / £{ask:,.2f}")
-c3.metric("Observed spread", f"{observed_spread:.3f}%" if observed_spread is not None else "Unavailable")
-c4.metric("Estimated round-trip cost", f"{round_trip:.3f}%")
-
-st.caption(f"Last market candle: {pd.to_datetime(last['time'], unit='s', utc=True).strftime('%d %b %Y %H:%M:%S UTC')} · Page refreshes every {refresh}s.")
-
-st.subheader("Strategy leaderboard")
-rows = []
-for key, model in MODELS.items():
-    acct = state["accounts"][key]
-    rows.append({
-        "Model": model["name"],
-        "Virtual equity": acct["cash"] + acct["btc"] * price,
-        "Net P/L": acct["cash"] + acct["btc"] * price - 1000,
-        "Return": (acct["cash"] + acct["btc"] * price) / 1000 - 1,
-        "Closed trades": len(acct["trades"]),
-        "Win rate": (
-            sum(1 for t in acct["trades"] if t["net_pnl"] > 0) / len(acct["trades"])
-            if acct["trades"] else None
-        ),
-        "Position": "Long" if acct["btc"] > 0 else "Cash",
-        "Status": acct.get("status", "Watching"),
-    })
-
-df = pd.DataFrame(rows).sort_values("Net P/L", ascending=False)
-display = df.copy()
-display["Virtual equity"] = display["Virtual equity"].map(lambda x: f"£{x:,.2f}")
-display["Net P/L"] = display["Net P/L"].map(lambda x: f"£{x:+,.2f}")
-display["Return"] = display["Return"].map(lambda x: f"{x:+.2%}")
-display["Win rate"] = display["Win rate"].map(lambda x: "—" if pd.isna(x) else f"{x:.1%}")
-st.dataframe(display, use_container_width=True, hide_index=True)
-
-st.subheader("Account performance")
-chart_rows = []
-for key, model in MODELS.items():
-    acct = state["accounts"][key]
-    history = acct.get("equity_history", [])
-    if history:
-        for item in history[-500:]:
-            chart_rows.append({"Time": pd.to_datetime(item["time"], unit="s", utc=True), "Equity (£)": item["equity"], "Model": model["name"]})
-if chart_rows:
-    chart = px.line(pd.DataFrame(chart_rows), x="Time", y="Equity (£)", color="Model")
-    chart.add_hline(y=1000, line_dash="dash", line_color="gray")
-    st.plotly_chart(chart, use_container_width=True)
-else:
-    st.info("Equity curves will appear as the simulation records market updates.")
-
-st.subheader("Model definitions")
-model_cols = st.columns(2)
-for i, (key, model) in enumerate(MODELS.items()):
-    with model_cols[i % 2]:
-        st.markdown(f"**{model['name']}**")
-        st.caption(model["description"])
-
-st.subheader("Recent simulated trades")
-trade_rows = []
-for key, model in MODELS.items():
-    for trade in state["accounts"][key].get("trades", [])[-8:]:
-        trade_rows.append({
+# Build one combined leaderboard for all 18 independent accounts.
+all_rows = []
+for product, state in states.items():
+    price = market_data[product]["price"]
+    for key, model in engine.MODELS.items():
+        acct = state["accounts"][key]
+        equity = acct["cash"] + acct["btc"] * price
+        trades = acct["trades"]
+        all_rows.append({
+            "Asset": product,
             "Model": model["name"],
-            "Closed (UTC)": datetime.fromtimestamp(trade["time"], tz=timezone.utc).strftime("%d %b %H:%M"),
-            "Net P/L": trade["net_pnl"],
-            "Return": trade["return_pct"],
-            "Reason": trade["reason"],
+            "Virtual equity": equity,
+            "Net P/L": equity - STARTING_CASH,
+            "Return": equity / STARTING_CASH - 1,
+            "Closed trades": len(trades),
+            "Win rate": (
+                sum(1 for trade in trades if trade["net_pnl"] > 0) / len(trades)
+                if trades else None
+            ),
+            "Position": "Long" if acct["btc"] > 0 else "Cash",
+            "Status": acct.get("status", "Watching"),
         })
-if trade_rows:
-    trades_df = pd.DataFrame(trade_rows).sort_values("Closed (UTC)", ascending=False)
-    trades_df["Net P/L"] = trades_df["Net P/L"].map(lambda x: f"£{x:+,.2f}")
-    trades_df["Return"] = trades_df["Return"].map(lambda x: f"{x:+.3f}%")
-    st.dataframe(trades_df, use_container_width=True, hide_index=True)
-else:
-    st.info("No completed paper trades yet. Models will wait until their signals clear the cost and risk filters.")
 
-with st.expander("Important methodology and limitations"):
+st.subheader("Combined strategy leaderboard — 18 accounts")
+leaderboard = pd.DataFrame(all_rows).sort_values("Net P/L", ascending=False)
+formatted = leaderboard.copy()
+formatted["Virtual equity"] = formatted["Virtual equity"].map(lambda x: f"£{x:,.2f}")
+formatted["Net P/L"] = formatted["Net P/L"].map(lambda x: f"£{x:+,.2f}")
+formatted["Return"] = formatted["Return"].map(lambda x: f"{x:+.2%}")
+formatted["Win rate"] = formatted["Win rate"].map(
+    lambda x: "—" if pd.isna(x) else f"{x:.1%}"
+)
+st.dataframe(formatted, use_container_width=True, hide_index=True)
+
+tabs = st.tabs(list(market_data.keys()))
+for tab, (product, info) in zip(tabs, market_data.items()):
+    with tab:
+        state = states[product]
+        st.subheader(f"{product} — account performance")
+        asset_rows = []
+        chart_rows = []
+        trade_rows = []
+        for key, model in engine.MODELS.items():
+            acct = state["accounts"][key]
+            equity = acct["cash"] + acct["btc"] * info["price"]
+            trades = acct["trades"]
+            asset_rows.append({
+                "Model": model["name"],
+                "Virtual equity": equity,
+                "Net P/L": equity - STARTING_CASH,
+                "Closed trades": len(trades),
+                "Position": "Long" if acct["btc"] > 0 else "Cash",
+                "Status": acct.get("status", "Watching"),
+            })
+            for point in acct.get("equity_history", [])[-500:]:
+                chart_rows.append({
+                    "Time": pd.to_datetime(point["time"], unit="s", utc=True),
+                    "Equity (£)": point["equity"],
+                    "Model": model["name"],
+                })
+            for trade in trades[-8:]:
+                trade_rows.append({
+                    "Model": model["name"],
+                    "Closed (UTC)": datetime.fromtimestamp(
+                        trade["time"], tz=timezone.utc
+                    ).strftime("%d %b %H:%M"),
+                    "Net P/L": trade["net_pnl"],
+                    "Return": trade["return_pct"],
+                    "Reason": trade["reason"],
+                })
+
+        asset_df = pd.DataFrame(asset_rows).sort_values("Net P/L", ascending=False)
+        asset_display = asset_df.copy()
+        asset_display["Virtual equity"] = asset_display["Virtual equity"].map(
+            lambda x: f"£{x:,.2f}"
+        )
+        asset_display["Net P/L"] = asset_display["Net P/L"].map(
+            lambda x: f"£{x:+,.2f}"
+        )
+        st.dataframe(asset_display, use_container_width=True, hide_index=True)
+
+        if chart_rows:
+            chart = px.line(
+                pd.DataFrame(chart_rows), x="Time", y="Equity (£)", color="Model"
+            )
+            chart.add_hline(y=STARTING_CASH, line_dash="dash", line_color="gray")
+            st.plotly_chart(chart, use_container_width=True)
+        else:
+            st.info("Equity curves will appear as completed one-minute candles are processed.")
+
+        with st.expander(f"{product} model definitions"):
+            for model in engine.MODELS.values():
+                st.markdown(f"**{model['name']}**")
+                st.caption(model["description"])
+
+        st.markdown("**Recent simulated trades**")
+        if trade_rows:
+            trades_df = pd.DataFrame(trade_rows).sort_values(
+                "Closed (UTC)", ascending=False
+            )
+            trades_df["Net P/L"] = trades_df["Net P/L"].map(
+                lambda x: f"£{x:+,.2f}"
+            )
+            trades_df["Return"] = trades_df["Return"].map(
+                lambda x: f"{x:+.3f}%"
+            )
+            st.dataframe(trades_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No completed paper trades yet. The models will wait for qualifying signals.")
+
+        if events_by_product.get(product):
+            with st.expander("Latest simulation events"):
+                for event in events_by_product[product]:
+                    st.write("• " + event)
+
+with st.expander("Methodology, safety and limitations"):
     st.markdown("""
-    - This is a research prototype, not a profit-making claim or investment recommendation.
-    - Public Coinbase market data is read-only. The app has no Coinbase account connection and cannot place real orders.
-    - Each of the six strategies starts with a separate £1,000 virtual account.
-    - The models are long-only spot simulations. They do not short Bitcoin or use leverage.
-    - The fee, slippage and spread inputs are estimates. Confirm your own Coinbase Advanced fee tier and use conservative assumptions.
-    - The cost gate blocks a new entry unless the model's planned take-profit distance exceeds estimated round-trip costs plus a safety margin. It does not guarantee the trade will reach its target.
-    - One-minute candle OHLC data cannot reproduce queue position, partial fills, latency or the exact path within a candle. Results will differ from real execution.
-    - Streamlit Community Cloud is not a guaranteed 24/7 trading server, and its local SQLite storage may reset on app rebuild/restart. Treat this as an initial prototype, not a persistent production service.
-    - No strategy should be considered validated from a short paper-trading period. Use out-of-sample backtests and several market regimes.
+    - This is a paper-trading research prototype. It does not connect to a Coinbase account and cannot place real orders.
+    - It reads public Coinbase market data for BTC-GBP, ETH-GBP and SOL-GBP. If a pair is unavailable or an endpoint fails, that asset is shown as unavailable and retried on refresh.
+    - Each of the six strategy models has a separate £1,000 virtual account for each asset: 18 accounts and £18,000 total virtual starting capital.
+    - All strategies are long-only spot simulations. No leverage, short selling or derivatives are used.
+    - The default fee (0.40% per side), slippage (0.03% per side) and estimated full spread (0.02%) are placeholders, not verified fee quotes or measured pair-specific costs. Use conservative assumptions.
+    - The entry cost gate requires the planned target to exceed estimated round-trip costs plus a 0.10 percentage-point safety margin. It does not guarantee a profitable outcome.
+    - Simulated fills use one-minute candle data and simplified spread/slippage assumptions. They do not model order-book depth, queue position, latency, partial fills or intrabar price paths.
+    - The app processes the last completed one-minute candle on page refresh. It is not tick-level or high-frequency trading.
+    - Streamlit Community Cloud may sleep when inactive, and local SQLite files may not survive app rebuilds/restarts. This is not a guaranteed 24/7 service or durable trading database.
+    - Paper results are not evidence of future returns. Test over multiple market regimes and use out-of-sample validation before drawing conclusions.
     """)
 
-st.caption("Build 0.1 · Paper trading only · No private keys or API secrets requested")
+st.caption("Multi-asset replacement build · paper trading only · no API keys or private credentials")

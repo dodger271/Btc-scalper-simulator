@@ -1,54 +1,42 @@
-# BTC Scalper Lab — Build 0.1
+# Multi-Asset Scalper Lab — replacement dashboard
 
-A mobile-friendly, **paper-trading-only** research prototype for Coinbase BTC-GBP public market data.
+A mobile-friendly, paper-trading-only research prototype for Coinbase public spot market data.
 
-## What it does
+## Markets and accounts
 
-- Reads public Coinbase Advanced Trade market data. No API key is required.
-- Runs six independent, long-only spot strategies.
-- Gives each model its own £1,000 virtual account.
-- Estimates trading fees, spread and slippage.
-- Blocks entries when the planned target does not exceed estimated round-trip costs plus a 0.10 percentage-point safety margin.
-- Records simulated positions, closed trades and equity curves in SQLite.
-- Includes a Streamlit dashboard designed to work in a phone browser.
+- BTC-GBP, ETH-GBP and SOL-GBP.
+- Six independent strategy models per market (18 virtual accounts total).
+- Each model/market account starts with £1,000 virtual cash (£18,000 total virtual starting capital).
+- Long-only spot simulation; no leverage, short selling, derivatives, real orders or Coinbase account connection.
+- Combined leaderboard plus separate BTC, ETH and SOL performance tabs.
 
-## Important limitations
+## Costs and risk controls
 
-This is an experimental prototype, not a validated trading system.
+The default assumptions are placeholders: 0.40% taker fee per side, 0.03% slippage per side and 0.02% estimated full spread. The entry gate requires a model's planned target to exceed estimated round-trip costs plus a 0.10 percentage-point safety margin. These assumptions are not verified Coinbase fee quotes or pair-specific measured spreads. Configure them conservatively.
 
-- It cannot place real trades and does not connect to your Coinbase account.
-- It does not short Bitcoin or use leverage.
-- Set the fee input to your actual Coinbase Advanced fee tier. The default 0.40% per side is only a placeholder, not a statement of your fee.
-- Candle-based fills are approximations. Real fills can differ because of order-book depth, queue position, latency, partial fills and intrabar price paths.
-- The app processes the last completed one-minute candle when the page refreshes. It is not a tick-by-tick or high-frequency system.
-- SQLite on a free hosted app may not be durable across restarts/redeployments. A persistent database and always-on worker are needed before treating this as a continuous 24/7 experiment.
-- Do not use paper results as evidence of future returns. Backtest with out-of-sample data and test across multiple market regimes.
+## Deploy
 
-## Run locally
-
-Requires Python 3.10+.
+The Streamlit app entry point is `app.py`.
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Deploy from a phone (one possible route)
+For Streamlit Community Cloud, select this repository and set the main file path to `app.py`.
 
-1. Create a GitHub account if you do not already have one.
-2. Create a new repository and upload `app.py`, `engine.py`, `requirements.txt`, and `README.md` from this ZIP.
-3. In Streamlit Community Cloud, create an app from that repository and choose `app.py`.
-4. Open the generated app URL on your phone.
+## Important limitations
 
-Streamlit Community Cloud may sleep when inactive and its local file storage is not a durable database. This route is suitable for an initial prototype, not guaranteed 24/7 operation. For a persistent continuous test, the next iteration should use an always-on worker plus durable storage (for example, a small cloud VM and managed PostgreSQL).
+- Public Coinbase market data only; no private credentials or trading permissions are needed.
+- The app processes the last completed one-minute candle when the page refreshes. It is not tick-level or high-frequency trading.
+- Candle-based fills are approximations and do not reproduce order-book depth, queue position, latency, partial fills or intrabar price paths.
+- Local SQLite databases are named `paper_btc_gbp.sqlite3`, `paper_eth_gbp.sqlite3` and `paper_sol_gbp.sqlite3`. Hosted ephemeral storage may reset on rebuild/restart.
+- Streamlit Community Cloud can sleep when inactive; this is not a guaranteed always-on 24/7 worker.
+- Paper results do not demonstrate future profitability. Validate across multiple market regimes and out-of-sample data.
 
-## Data source
+## Files
 
-Coinbase Advanced Trade public market-data endpoints:
-- `GET https://api.coinbase.com/api/v3/brokerage/market/products/BTC-GBP`
-- `GET https://api.coinbase.com/api/v3/brokerage/market/products/BTC-GBP/candles`
-
-See Coinbase's official API reference:
-https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/get-public-product-candles
-
-No private keys, account credentials, or trading permissions are requested.
+- `app.py` — multi-asset Streamlit dashboard (this replaces the old BTC-only dashboard).
+- `engine.py` — shared six-strategy paper-trading engine.
+- `requirements.txt` — Python dependencies.
+- `worker_multi.py` — optional command-line worker for separate research runs; the dashboard does not require it.
